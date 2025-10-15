@@ -1,0 +1,565 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Video LR Splitter — VR (우세안/약시안) Fused — XR fix</title>
+<style>
+  html,body{height:100%;margin:0;background:#000;color:#eee;font-family:Segoe UI,Roboto,Helvetica,Arial}
+  .wrap{max-width:1100px;margin:12px auto;padding:12px}
+  .card{background:rgba(255,255,255,0.03);padding:10px;border-radius:8px;margin-bottom:12px}
+  .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .btn{background:#2dd4bf;border:none;color:#042022;padding:8px 10px;border-radius:6px;cursor:pointer}
+  canvas{background:#111;max-width:100%;display:block;border-radius:6px}
+  .muted{opacity:.85}
+  .tag{background:#071827;padding:6px;border-radius:6px;border:1px solid #0b3f38}
+  label.small{font-size:.9em;opacity:.9}
+  input[type="file"]{max-width:300px}
+  input[type="number"]{width:80px}
+  select.small{min-width:120px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h2>Video LR Splitter — VR (우세안/약시안) Fused — XR fix</h2>
+
+  <div class="card">
+    <div class="row">
+      <label class="tag">비디오 소스</label>
+      <input id="fileVideo" type="file" accept="video/*">
+      <button id="useCamera" class="btn">카메라 사용</button>
+      <span id="videoInfo" class="muted">(미선택)</span>
+    </div>
+
+    <div class="row" style="margin-top:8px">
+      <label>조각 밀도</label><input id="cellScale" type="range" min="6" max="120" value="60"><span id="cellScaleV">60</span>
+      <label>난수 시드</label><input id="seed" type="number" value="1234" style="width:110px">
+      <label>처리 해상도</label>
+      <select id="scaleDown">
+        <option value="1">원본</option>
+        <option value="0.75">75%</option>
+        <option value="0.5" selected>50%</option>
+        <option value="0.25">25%</option>
+      </select>
+      <button id="startProc" class="btn">Start</button>
+      <button id="stopProc" class="btn" disabled>Stop</button>
+    </div>
+
+    <div class="row" style="margin-top:8px">
+      <button id="screenshotTriple" class="btn" disabled>Screenshot Original+L+R</button>
+      <span id="status" class="muted">Ready</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <label class="tag">채움 옵션</label>
+      <label>모드</label>
+      <select id="fillMode" class="small">
+        <option value="0">투명/검정(기본)</option>
+        <option value="1">팔레트 색 채우기(단색)</option>
+        <option value="2" selected>타일 이미지 사용</option>
+        <option value="4">타일 이미지 선택 안함 (default blurred grid)</option>
+        <option value="3">보로노이 팔레트 채우기(랜덤)</option>
+      </select>
+    </div>
+
+    <div class="row" id="tileRow" style="margin-top:6px;">
+      <label>타일 이미지</label><input id="tileFile" type="file" accept="image/*">
+      <label>타일 스케일</label><input id="tileScale" type="range" min="1" max="32" value="6"><span id="tileScaleV">6</span>
+    </div>
+
+    <div class="row" style="margin-top:10px;align-items:center">
+      <label class="tag">우세안(Dominant eye)</label>
+      <select id="dominantEye">
+        <option value="left" selected>Left (좌안)</option>
+        <option value="right">Right (우안)</option>
+      </select>
+      <label class="small muted">간헐 적용</label>
+      <input id="intermittent" type="checkbox">
+      <label class="small muted">간격(s)</label><input id="intervalSec" type="number" min="0.5" step="0.5" value="5">
+      <label class="small muted">표시시간(s)</label><input id="visibleSec" type="number" min="0" step="0.1" value="2">
+      <label class="small muted">fade(s)</label><input id="fadeSec" type="number" min="0" step="0.05" value="0.5" disabled>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <div style="flex:1;min-width:200px">
+        <strong>Left Output (preview)</strong>
+        <canvas id="leftCanvas"></canvas>
+      </div>
+      <div style="flex:1;min-width:200px">
+        <strong>Right Output (preview)</strong>
+        <canvas id="rightCanvas"></canvas>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row"><strong>Combined Preview (Fused)</strong></div>
+    <canvas id="previewCanvas" style="height:240px"></canvas>
+  </div>
+
+  <div class="card">
+    <div><strong>Runtime Log</strong></div>
+    <pre id="log" style="max-height:160px;overflow:auto;background:#000;padding:8px;border-radius:6px"></pre>
+  </div>
+</div>
+
+<video id="srcVideo" playsinline muted style="display:none;"></video>
+
+<script type="module">
+import * as THREE from 'https://unpkg.com/three@0.160.0/build/three.module.js';
+import { VRButton } from 'https://unpkg.com/three@0.160.0/examples/jsm/webxr/VRButton.js';
+
+const $ = id => document.getElementById(id);
+const logEl = $('log'); function rlog(...a){ logEl.textContent = new Date().toLocaleTimeString() + ' › ' + a.map(x=> typeof x==='object'?JSON.stringify(x):String(x)).join(' ') + '\n' + logEl.textContent; }
+
+let renderer, splitScene, splitCam, fsQuad;
+let splitProcMat;
+let rtProcL, rtProcR;
+let videoTex = null; let videoEl = $('srcVideo');
+let animId = null; let processing = false;
+let tileTex = null;
+let defaultGridTex = null;
+
+let sceneXR, hudGroup, overlayPlane;
+
+// UI
+const fileVideo = $('fileVideo'); const startBtn = $('startProc'), stopBtn = $('stopProc');
+const leftCanvas = $('leftCanvas'), rightCanvas = $('rightCanvas'), previewCanvas=$('previewCanvas');
+const cellScale = $('cellScale'), cellScaleV=$('cellScaleV'); const seed = $('seed'); const videoInfo = $('videoInfo'); const status = $('status');
+const scaleDown = $('scaleDown'); const useCamera = $('useCamera');
+
+const fillMode = $('fillMode');
+const tileFile = $('tileFile');
+const tileScale = $('tileScale'), tileScaleV = $('tileScaleV');
+
+const screenshotTriple = $('screenshotTriple');
+
+const dominantEyeSel = $('dominantEye');
+const intermittentChk = $('intermittent');
+const intervalSecIn = $('intervalSec'), visibleSecIn = $('visibleSec'), fadeSecIn = $('fadeSec');
+
+cellScale.oninput = ()=> { cellScaleV.textContent = cellScale.value; if(splitProcMat) splitProcMat.uniforms.uScale.value = Number(cellScale.value); };
+tileScale.oninput = ()=> tileScaleV.textContent = tileScale.value;
+
+// Shader: produces processed color with alpha = maskProc
+const imgVert = `varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`;
+const procFrag = `
+precision highp float;
+uniform sampler2D uSrc;
+uniform float uScale;
+uniform float uSeed;
+uniform float uWhich;
+uniform int   uMode;
+uniform vec4  uFillColor;
+uniform sampler2D uTile;
+uniform sampler2D uDefaultGrid;
+uniform bool  uHasTile;
+uniform float uTileScale;
+varying vec2 vUv;
+float hash11(float n){return fract(sin(n)*43758.5453123);}
+vec2 hash21(vec2 p){ return fract(sin(vec2(dot(p,vec2(127.1,311.7)), dot(p,vec2(269.5,183.3)))+uSeed)*43758.5453); }
+float decide(vec2 cell){ return step(0.5, hash11(dot(cell+uSeed, vec2(12.9898,78.233)))); }
+void main(){
+  vec2 guv = vUv * uScale;
+  vec2 g = floor(guv);
+  float best = 1e9; vec2 bestCell = g;
+  for(int j=-1;j<=1;j++){
+    for(int i=-1;i<=1;i++){
+      vec2 cell = g + vec2(float(i), float(j));
+      vec2 rnd = hash21(cell);
+      vec2 p = cell + rnd;
+      vec2 d = p - guv;
+      float dist = dot(d,d);
+      if(dist < best){ best = dist; bestCell = cell; }
+    }
+  }
+  float side = decide(bestCell);
+  float keep = (uWhich < 0.5) ? (1.0 - step(0.5, side)) : step(0.5, side);
+  float maskProc = 1.0 - keep;
+  vec4 proc;
+  if(uMode == 0){ proc = vec4(0.0,0.0,0.0,1.0); }
+  else if(uMode == 1){ proc = uFillColor; }
+  else if(uMode == 2){
+    if(uHasTile){ vec2 tuv = fract(vUv * uTileScale); proc = texture2D(uTile, tuv); } else { proc = vec4(0.0,0.0,0.0,1.0); }
+  } else if(uMode == 4){
+    proc = texture2D(uDefaultGrid, vUv);
+  } else { proc = vec4(0.0,0.0,0.0,1.0); }
+  gl_FragColor = vec4(proc.rgb, maskProc);
+}
+`;
+
+// Init Three + XR
+function initThree(){
+  renderer = new THREE.WebGLRenderer({antialias:true, alpha:false});
+  renderer.setPixelRatio(window.devicePixelRatio || 1);
+  renderer.setSize(900,500);
+  renderer.xr.enabled = true;
+  document.body.appendChild(renderer.domElement);
+  document.body.appendChild(VRButton.createButton(renderer));
+
+  splitScene = new THREE.Scene();
+  splitCam = new THREE.OrthographicCamera(-1,1,1,-1,0,1);
+  fsQuad = new THREE.Mesh(new THREE.PlaneGeometry(2,2), new THREE.MeshBasicMaterial({color:0}));
+  splitScene.add(fsQuad);
+
+  splitProcMat = new THREE.ShaderMaterial({
+    uniforms:{
+      uSrc:{value:null},
+      uScale:{value:Number(cellScale.value)},
+      uSeed:{value:Number(seed.value)},
+      uWhich:{value:0.0},
+      uMode:{value:2},
+      uFillColor:{value:new THREE.Vector4(0,0,0,1)},
+      uTile:{value:null},
+      uDefaultGrid:{value:null},
+      uHasTile:{value:false},
+      uTileScale:{value:Number(tileScale.value)}
+    },
+    vertexShader: imgVert,
+    fragmentShader: procFrag,
+    transparent: true
+  });
+
+  // XR HUD: base plane + overlay plane (head-locked)
+  sceneXR = new THREE.Scene();
+  hudGroup = new THREE.Group();
+  sceneXR.add(hudGroup);
+
+  const baseGeo = new THREE.PlaneGeometry(0.9, 0.50625); // 16:9-ish
+  const baseMat = new THREE.MeshBasicMaterial({map:null, side:THREE.DoubleSide});
+  const basePlane = new THREE.Mesh(baseGeo, baseMat);
+  basePlane.position.set(0, 0, -1.5);
+  hudGroup.add(basePlane);
+
+  overlayPlane = new THREE.Mesh(baseGeo, new THREE.MeshBasicMaterial({map:null, transparent:true, opacity:0.0, side:THREE.DoubleSide}));
+  overlayPlane.position.copy(basePlane.position);
+  overlayPlane.renderOrder = 1000;
+  hudGroup.add(overlayPlane);
+
+  // session start/end handling: ensure video is playing and textures are assigned
+  renderer.xr.addEventListener('sessionstart', async ()=>{
+    rlog('XR sessionstart event');
+    try{
+      // try to play the video (user gesture may be required before)
+      await videoEl.play();
+      rlog('video.play() OK in sessionstart');
+    }catch(e){
+      rlog('video.play() failed in sessionstart, error:', e);
+    }
+    // re-create VideoTexture to be safe and assign to base plane
+    try{
+      if(videoTex){ try{ videoTex.dispose(); }catch(e){} }
+      videoTex = new THREE.VideoTexture(videoEl);
+      videoTex.minFilter = THREE.LinearFilter; videoTex.magFilter = THREE.LinearFilter; videoTex.format = THREE.RGBAFormat;
+      // assign to base plane material
+      if(sceneXR.children.length){
+        const bp = hudGroup.children.find(m=>m.material && m.material.map === null);
+        if(bp){
+          bp.material.map = videoTex;
+          bp.material.needsUpdate = true;
+        }
+      }
+      rlog('VideoTexture recreated and assigned for XR');
+    }catch(e){
+      rlog('VideoTexture creation failed in sessionstart', e);
+    }
+  });
+
+  renderer.xr.addEventListener('sessionend', ()=>{
+    rlog('XR sessionend event');
+    // nothing special for now
+  });
+}
+
+// create RTs
+function createTargets(w,h,scale=1){
+  const W = Math.max(1, Math.floor(w*scale));
+  const H = Math.max(1, Math.floor(h*scale));
+  rtProcL = new THREE.WebGLRenderTarget(W,H,{format:THREE.RGBAFormat,type:THREE.UnsignedByteType});
+  rtProcR = new THREE.WebGLRenderTarget(W,H,{format:THREE.RGBAFormat,type:THREE.UnsignedByteType});
+  renderer.setSize(Math.max(900, W), Math.max(500, H));
+  return {W,H};
+}
+
+function readRTtoCanvas(rt){
+  const W = rt.width, H = rt.height;
+  const pixels = new Uint8Array(W*H*4);
+  try{ renderer.readRenderTargetPixels(rt,0,0,W,H,pixels); }catch(e){ rlog('readRenderTargetPixels failed', e); }
+  const can = document.createElement('canvas'); can.width=W; can.height=H; const ctx = can.getContext('2d');
+  const imgData = ctx.createImageData(W,H);
+  for(let y=0;y<H;y++){ const srcStart=(H-1-y)*W*4; imgData.data.set(pixels.subarray(srcStart,srcStart+W*4), y*W*4); }
+  ctx.putImageData(imgData,0,0); return can;
+}
+
+function makeDefaultGridTexture(size=128, cells=24){
+  const c = document.createElement('canvas'); c.width=c.height=size;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#fff'; ctx.fillRect(0,0,size,size);
+  const cellSize = size/cells;
+  ctx.fillStyle = 'rgba(0,0,0,0.06)';
+  for(let y=0;y<cells;y++){ for(let x=0;x<cells;x++){ ctx.fillRect(x*cellSize+1, y*cellSize+1, cellSize-2, cellSize-2); } }
+  // apply blur if filter supported
+  const c2 = document.createElement('canvas'); c2.width=c2.height=size; const ctx2 = c2.getContext('2d');
+  try{ ctx2.filter = 'blur(2px)'; ctx2.drawImage(c,0,0); }catch(e){ ctx2.drawImage(c,0,0); }
+  const tex = new THREE.Texture(c2); tex.needsUpdate = true;
+  return tex;
+}
+
+// Intermittent settings
+let intermittentEnabled=false, intervalSec=Number(intervalSecIn.value)||5, visibleSec=Number(visibleSecIn.value)||2;
+const fadeSec = 0.5;
+let dominantEye = dominantEyeSel.value||'left';
+let splitActive=false, lastStart=0, splitStartTime=0;
+function updateIntermittentSettings(){ intermittentEnabled = intermittentChk.checked; intervalSec = Math.max(0.1, parseFloat(intervalSecIn.value)||5); visibleSec = Math.max(0, parseFloat(visibleSecIn.value)||2); dominantEye = dominantEyeSel.value||'left'; rlog('intermittent', {enabled:intermittentEnabled, intervalSec, visibleSec, fadeSec, dominantEye}); }
+dominantEyeSel.addEventListener('change', updateIntermittentSettings);
+intermittentChk.addEventListener('change', updateIntermittentSettings);
+intervalSecIn.addEventListener('input', updateIntermittentSettings);
+visibleSecIn.addEventListener('input', updateIntermittentSettings);
+
+// Controller button polling (right controller) - toggle dominant eye on rising edge of secondary buttons
+const prevButtonPressed = new WeakMap();
+function pollControllerButtonsAndToggle(session){
+  if(!session) return;
+  for(const inputSource of session.inputSources){
+    if(!inputSource.gamepad) continue;
+    if(inputSource.handedness !== 'right') continue;
+    const gp = inputSource.gamepad;
+    const secondaryPressed = gp.buttons.some((b,i)=> i>0 && b && b.pressed );
+    const prev = prevButtonPressed.get(inputSource) || false;
+    if(secondaryPressed && !prev){
+      dominantEye = (dominantEye === 'left') ? 'right' : 'left';
+      dominantEyeSel.value = dominantEye;
+      rlog('Dominant eye toggled by controller ->', dominantEye);
+      prevButtonPressed.set(inputSource, true);
+    } else if(!secondaryPressed && prev){
+      prevButtonPressed.set(inputSource, false);
+    } else {
+      prevButtonPressed.set(inputSource, secondaryPressed);
+    }
+  }
+}
+
+// start processing + main loop
+async function startProcessing(){
+  // ensure video ready and playing
+  if(!videoTex){
+    if(videoEl.src || videoEl.srcObject){
+      try{ await videoEl.play(); }catch(e){ rlog('video.play() blocked (needs user gesture)', e); }
+      setVideoTexture();
+    }
+  }
+  if(!videoTex){ rlog('no video source'); return; }
+
+  if(processing) return;
+  processing=true; startBtn.disabled=true; stopBtn.disabled=false;
+  const vidW = videoEl.videoWidth, vidH = videoEl.videoHeight;
+  if(!vidW||!vidH){ rlog('video metadata missing'); processing=false; return; }
+  const scale = Number(scaleDown.value);
+  createTargets(vidW, vidH, scale);
+
+  defaultGridTex = makeDefaultGridTexture(128,24);
+  splitProcMat.uniforms.uDefaultGrid.value = defaultGridTex;
+
+  splitProcMat.uniforms.uSrc.value = videoTex;
+  splitProcMat.uniforms.uScale.value = Number(cellScale.value);
+  splitProcMat.uniforms.uSeed.value = Number(seed.value);
+  splitProcMat.uniforms.uTileScale.value = Number(tileScale.value);
+
+  updateIntermittentSettings();
+  lastStart = performance.now()/1000; splitActive=false;
+
+  // on each frame: render proc overlays to rtProcL/rtProcR, draw desktop previews, and render XR per-eye
+  renderer.setAnimationLoop(function loop(time, xrFrame){
+    const now = performance.now()/1000;
+    const session = renderer.xr.getSession ? renderer.xr.getSession() : null;
+    if(session) pollControllerButtonsAndToggle(session);
+
+    // compute mix (fade)
+    let currentMix = 1.0;
+    if(intermittentEnabled){
+      if(!splitActive && (now - lastStart) >= intervalSec){ splitActive=true; splitStartTime=now; lastStart=now; }
+      if(splitActive){
+        const elapsed = now - splitStartTime;
+        const tFadeIn = fadeSec, tVisible = visibleSec, tFadeOut = fadeSec;
+        const tTotal = tFadeIn + tVisible + tFadeOut;
+        if(elapsed < 0) currentMix = 0;
+        else if(elapsed < tFadeIn) currentMix = (tFadeIn>0) ? (elapsed/tFadeIn) : 1.0;
+        else if(elapsed < tFadeIn + tVisible) currentMix = 1.0;
+        else if(elapsed < tTotal) currentMix = (tFadeOut>0) ? (1.0 - (elapsed - (tFadeIn + tVisible))/tFadeOut) : 0.0;
+        else { splitActive=false; currentMix=0.0; }
+      } else currentMix = 0.0;
+    } else currentMix = 1.0;
+
+    // set uMode and tile
+    const mode = Number(fillMode.value);
+    splitProcMat.uniforms.uMode.value = mode;
+    splitProcMat.uniforms.uHasTile.value = !!tileTex;
+    if(tileTex) splitProcMat.uniforms.uTile.value = tileTex;
+
+    // produce processed overlay (alpha = maskProc) into RTs
+    fsQuad.material = splitProcMat;
+
+    splitProcMat.uniforms.uWhich.value = 0.0;
+    renderer.setRenderTarget(rtProcL); renderer.render(splitScene, splitCam);
+
+    splitProcMat.uniforms.uWhich.value = 1.0;
+    renderer.setRenderTarget(rtProcR); renderer.render(splitScene, splitCam);
+
+    renderer.setRenderTarget(null);
+
+    // desktop preview: draw original + overlay for dominant eye
+    try{
+      const origCan = document.createElement('canvas'); origCan.width=rtProcL.width; origCan.height=rtProcL.height;
+      const octx = origCan.getContext('2d'); octx.drawImage(videoEl,0,0,origCan.width, origCan.height);
+
+      // left preview
+      leftCanvas.width = origCan.width; leftCanvas.height = origCan.height;
+      const lctx = leftCanvas.getContext('2d'); lctx.clearRect(0,0,leftCanvas.width,leftCanvas.height);
+      lctx.drawImage(origCan,0,0);
+      const overlayL = readRTtoCanvas(rtProcL);
+      lctx.globalAlpha = (dominantEye === 'left') ? currentMix * 0.85 : 0.0;
+      lctx.drawImage(overlayL,0,0,leftCanvas.width,leftCanvas.height);
+      lctx.globalAlpha = 1.0;
+
+      // right preview
+      rightCanvas.width = origCan.width; rightCanvas.height = origCan.height;
+      const rctx = rightCanvas.getContext('2d'); rctx.clearRect(0,0,rightCanvas.width,rightCanvas.height);
+      rctx.drawImage(origCan,0,0);
+      const overlayR = readRTtoCanvas(rtProcR);
+      rctx.globalAlpha = (dominantEye === 'right') ? currentMix * 0.85 : 0.0;
+      rctx.drawImage(overlayR,0,0,rightCanvas.width,rightCanvas.height);
+      rctx.globalAlpha = 1.0;
+
+      // combined fused preview
+      previewCanvas.width = origCan.width; previewCanvas.height = origCan.height;
+      const pctx = previewCanvas.getContext('2d'); pctx.clearRect(0,0,previewCanvas.width, previewCanvas.height);
+      pctx.drawImage(origCan,0,0);
+      if(dominantEye === 'left'){ pctx.globalAlpha = currentMix * 0.85; pctx.drawImage(overlayL,0,0,previewCanvas.width,previewCanvas.height); pctx.globalAlpha = 1.0; }
+      else { pctx.globalAlpha = currentMix * 0.85; pctx.drawImage(overlayR,0,0,previewCanvas.width,previewCanvas.height); pctx.globalAlpha = 1.0; }
+    }catch(e){
+      // ignore preview issues
+    }
+
+    // XR rendering per-eye
+    const xrCam = renderer.xr.getCamera ? renderer.xr.getCamera(new THREE.PerspectiveCamera()) : null;
+    if(xrFrame && xrCam && xrCam.isArrayCamera){
+      // ensure base plane has video texture assigned
+      if(renderer._xrBasePlane && !renderer._xrBasePlane.material.map && videoTex){ renderer._xrBasePlane.material.map = videoTex; renderer._xrBasePlane.material.needsUpdate = true; }
+
+      // position hudGroup to follow head pose
+      hudGroup.matrix.copy(xrCam.matrixWorld);
+      hudGroup.matrix.decompose(hudGroup.position, hudGroup.quaternion, hudGroup.scale);
+      hudGroup.updateMatrixWorld(true);
+
+      // per-eye: assign overlay texture and opacity then render sceneXR with subcamera
+      for(let i=0;i<xrCam.cameras.length;i++){
+        const subCam = xrCam.cameras[i];
+        if(i === 0){
+          overlayPlane.material.map = rtProcL.texture;
+          overlayPlane.material.opacity = (dominantEye === 'left') ? currentMix : 0.0;
+        } else {
+          overlayPlane.material.map = rtProcR.texture;
+          overlayPlane.material.opacity = (dominantEye === 'right') ? currentMix : 0.0;
+        }
+        overlayPlane.material.needsUpdate = true;
+        renderer.render(sceneXR, subCam);
+      }
+    }
+  });
+
+  status.textContent = 'Processing';
+  rlog('Processing started - XR fix active. Ensure you played the video at least once before entering VR.');
+}
+
+function stopProcessing(){
+  processing=false; startBtn.disabled=false; stopBtn.disabled=true;
+  renderer.setAnimationLoop(null);
+  status.textContent='Stopped';
+  rlog('Processing stopped');
+}
+
+// file/camera handling
+fileVideo.addEventListener('change', async (e)=>{
+  const f = e.target.files?.[0]; if(!f) return;
+  const url = URL.createObjectURL(f);
+  videoEl.src = url; videoEl.muted = true;
+  try{ await videoEl.play(); }catch(e){ rlog('play blocked until user gesture', e); }
+  setVideoTexture();
+  videoInfo.textContent = `${f.name} · ${videoEl.videoWidth}×${videoEl.videoHeight}`;
+  startBtn.disabled = false;
+});
+$('tileFile').addEventListener('change', async (e)=>{
+  const f = e.target.files?.[0]; if(!f) return;
+  const img = await loadImageFromFile(f);
+  if(tileTex) tileTex.dispose();
+  tileTex = new THREE.Texture(img); tileTex.needsUpdate = true; tileTex.wrapS = tileTex.wrapT = THREE.RepeatWrapping;
+  if(splitProcMat){ splitProcMat.uniforms.uTile.value = tileTex; splitProcMat.uniforms.uHasTile.value = true; }
+  rlog('tile loaded');
+});
+$('useCamera').addEventListener('click', async ()=>{
+  try{
+    const s = await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'}, audio:false});
+    videoEl.srcObject = s; videoEl.muted = true;
+    await videoEl.play();
+    setVideoTexture();
+    videoInfo.textContent = 'Camera stream';
+    startBtn.disabled = false;
+  }catch(e){ rlog('camera error', e); }
+});
+
+function setVideoTexture(){
+  try{
+    if(videoTex){ try{ videoTex.dispose(); }catch(e){} }
+    videoTex = new THREE.VideoTexture(videoEl);
+    videoTex.minFilter = THREE.LinearFilter; videoTex.magFilter = THREE.LinearFilter; videoTex.format = THREE.RGBAFormat;
+    if(splitProcMat) splitProcMat.uniforms.uSrc.value = videoTex;
+    // assign to XR base plane if created
+    if(renderer && renderer._xrBasePlane && renderer._xrBasePlane.material){ renderer._xrBasePlane.material.map = videoTex; renderer._xrBasePlane.material.needsUpdate = true; }
+    rlog('VideoTexture set');
+  }catch(e){ rlog('setVideoTexture error', e); }
+}
+
+// helpers
+function loadImageFromFile(file){ return new Promise((res,rej)=>{ const url=URL.createObjectURL(file); const img=new Image(); img.onload=()=>{ URL.revokeObjectURL(url); res(img); }; img.onerror=(e)=>{ URL.revokeObjectURL(url); rej(e); }; img.src=url; }); }
+function canvasToBlob(canvas,mime,quality){ return new Promise(res=>{ try{ canvas.toBlob(b=>res(b||null), mime, quality); }catch(e){ rlog('toBlob error', e); res(null); } }); }
+function triggerDownloadFromBlob(blob, filename){ if(!blob){ rlog('no blob'); return; } const url=URL.createObjectURL(blob); const a=document.createElement('a'); a.href=url; a.download=filename; document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(url),10000); rlog('download', filename); }
+async function captureVideoFrameToBlob(video,w,h,mime,quality){ if(!video) return null; try{ const c=document.createElement('canvas'); c.width=w; c.height=h; const ctx=c.getContext('2d'); ctx.drawImage(video,0,0,w,h); return await canvasToBlob(c,mime,quality); }catch(e){ rlog('capture error', e); return null; } }
+function timestampForName(){ const d=new Date(), z=n=>String(n).padStart(2,'0'); return `${d.getFullYear()}${z(d.getMonth()+1)}${z(d.getDate())}_${z(d.getHours())}${z(d.getMinutes())}${z(d.getSeconds())}`; }
+
+// screenshot triple binding
+screenshotTriple.addEventListener('click', async ()=>{
+  const mime = 'image/png'; const ext = 'png';
+  const W = rtProcL?rtProcL.width:Math.max(1, Math.floor(videoEl.videoWidth * Number(scaleDown.value)));
+  const H = rtProcL?rtProcL.height:Math.max(1, Math.floor(videoEl.videoHeight * Number(scaleDown.value)));
+  const ts = timestampForName();
+  const [blobOrig, blobL, blobR] = await Promise.all([ captureVideoFrameToBlob(videoEl,W,H,mime), canvasToBlob(leftCanvas,mime), canvasToBlob(rightCanvas,mime) ]);
+  if(blobOrig) triggerDownloadFromBlob(blobOrig, `orig_${ts}.${ext}`);
+  setTimeout(()=>{ if(blobL) triggerDownloadFromBlob(blobL, `left_${ts}.${ext}`); }, 140);
+  setTimeout(()=>{ if(blobR) triggerDownloadFromBlob(blobR, `right_${ts}.${ext}`); }, 300);
+});
+
+// UI events
+fillMode.addEventListener('change', ()=>{ if(splitProcMat) splitProcMat.uniforms.uMode.value = Number(fillMode.value); });
+tileScale.addEventListener('input', ()=>{ if(splitProcMat) splitProcMat.uniforms.uTileScale.value = Number(tileScale.value); });
+
+seed.addEventListener('input', ()=>{ if(splitProcMat) splitProcMat.uniforms.uSeed.value = Number(seed.value); rlog('seed updated', Number(seed.value)); });
+
+window.addEventListener('load', ()=>{
+  initThree();
+  splitProcMat.uniforms.uDefaultGrid.value = makeDefaultGridTexture(128,24);
+  cellScaleV.textContent = cellScale.value;
+  fadeSecIn.value = 0.5; fadeSecIn.disabled = true;
+  rlog('Ready (XR-fix build). Play video once, then press VR button.');
+});
+
+// wire Start/Stop
+startBtn.addEventListener('click', startProcessing);
+stopBtn.addEventListener('click', stopProcessing);
+
+</script>
+</body>
+</html>
